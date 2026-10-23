@@ -13,9 +13,11 @@ PROTOCOL = "2025-06-18"
 
 TOOLS = [
     {"name": "screen_shot",
-     "description": "Capture the screen (or one window by title substring) to a PNG file and return its path and size.",
+     "description": "Capture the screen (or one window by title substring) to a PNG file and return its path and size. With a title, the default method captures the window's own content even when it is covered by other windows.",
      "inputSchema": {"type": "object", "properties": {
          "title": {"type": "string", "description": "Substring of the window title to capture; omit for the full screen"},
+         "method": {"type": "string", "enum": ["auto", "printwindow", "screen"], "default": "auto",
+                    "description": "Only with title: auto/printwindow capture the window content itself; screen grabs its on-screen area (cheaper, but sees whatever covers it)"},
          "out": {"type": "string", "description": "Output PNG path; omit for an auto name under pc-tools/shots"}}}},
     {"name": "find_window",
      "description": "List visible top-level windows whose title contains the substring, with their screen rectangles.",
@@ -52,7 +54,7 @@ TOOLS = [
 ]
 
 DISPATCH = {
-    "screen_shot": lambda **a: D.shot(out=a.get("out"), title=a.get("title")),
+    "screen_shot": lambda **a: D.shot(out=a.get("out"), title=a.get("title"), method=a.get("method", "auto")),
     "find_window": lambda **a: {"windows": D.find_windows(a.get("title", ""))},
     "focus_window": lambda **a: D.focus_window(a["title"]),
     "mouse_move": lambda **a: D.move(a["x"], a["y"]),

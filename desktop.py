@@ -59,6 +59,81 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", INPUT_UNION)]
 
 
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+PW_RENDERFULLCONTENT = 2
+
+
+def _shot_printwindow(hwnd):
+    """Capture a window's own content, even when it is covered by other windows."""
+    gdi32 = ctypes.windll.gdi32
+    if user32.IsIconic(hwnd):
+        raise RuntimeError("window is minimized; focus it first")
+    r = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    w, h = r.right - r.left, r.bottom - r.top
+    if w <= 0 or h <= 0:
+        raise RuntimeError("window has no valid size")
+    src_dc = user32.GetWindowDC(hwnd)
+    mem_dc = gdi32.CreateCompatibleDC(src_dc)
+    bmp = gdi32.CreateCompatibleBitmap(src_dc, w, h)
+    gdi32.SelectObject(mem_dc, bmp)
+    try:
+        if not user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT):
+            raise RuntimeError("PrintWindow failed")
+        bi = BITMAPINFOHEADER()
+        bi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bi.biWidth, bi.biHeight, bi.biPlanes, bi.biBitCount = w, -h, 1, 32
+        buf = (ctypes.c_byte * (w * h * 4))()
+        if not gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bi), 0):
+            raise RuntimeError("GetDIBits failed")
+        from PIL import Image
+        return Image.frombuffer("RGB", (w, h), bytes(buf), "raw", "BGRX", 0, 1)
+    finally:
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(hwnd, src_dc)
+
+
+def _is_blank(img):
+    return all(hi == 0 for _lo, hi in img.getextrema())
+
+
+def shot(out=None, title=None, method="auto"):
+    from PIL import ImageGrab
+    img, used = None, "screen"
+    rect = None
+    if title:
+        wins = find_windows(title)
+        if not wins:
+            raise RuntimeError(f"no visible window title contains {title!r}")
+        rect = wins[0]["rect"]
+        if method in ("auto", "printwindow"):
+            try:
+                img = _shot_printwindow(wins[0]["hwnd"])
+                if _is_blank(img):
+                    raise RuntimeError("PrintWindow returned a blank image")
+                used = "printwindow"
+            except Exception:
+                if method == "printwindow":
+                    raise
+                img = None
+    if img is None:
+        bbox = tuple(rect) if rect else None
+        img = ImageGrab.grab(bbox=bbox, include_layered_windows=True, all_screens=True)
+        used = "screen"
+    if not out:
+        out = Path(__file__).parent / "shots" / f"shot-{int(time.time() * 1000)}.png"
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    img.save(out)
+    return {"path": str(Path(out).resolve()), "width": img.width, "height": img.height, "method": used}
+
+
 def send(*inputs):
     arr = (INPUT * len(inputs))(*inputs)
     n = user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
@@ -72,23 +147,6 @@ def _mouse(flag, data=0):
 
 def _keybd(vk, scan, flags):
     return INPUT(INPUT_KEYBOARD, INPUT_UNION(ki=KEYBDINPUT(vk, scan, flags, 0, 0)))
-
-
-def shot(out=None, title=None):
-    from PIL import ImageGrab
-    bbox = None
-    if title:
-        wins = find_windows(title)
-        if not wins:
-            raise RuntimeError(f"no visible window title contains {title!r}")
-        r = wins[0]["rect"]
-        bbox = (r[0], r[1], r[2], r[3])
-    img = ImageGrab.grab(bbox=bbox, include_layered_windows=True, all_screens=True)
-    if not out:
-        out = Path(__file__).parent / "shots" / f"shot-{int(time.time() * 1000)}.png"
-    Path(out).parent.mkdir(parents=True, exist_ok=True)
-    img.save(out)
-    return {"path": str(Path(out).resolve()), "width": img.width, "height": img.height}
 
 
 def find_windows(title="", limit=50):
@@ -215,6 +273,8 @@ def main(argv=None):
     sp = sub.add_parser("shot")
     sp.add_argument("--title")
     sp.add_argument("--out")
+    sp.add_argument("--method", choices=["auto", "printwindow", "screen"], default="auto",
+                    help="with --title: printwindow captures the window even when covered; screen grabs its screen area")
 
     sp = sub.add_parser("find")
     sp.add_argument("--title", default="")
@@ -247,7 +307,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     try:
         if a.cmd == "shot":
-            r = shot(out=a.out, title=a.title)
+            r = shot(out=a.out, title=a.title, method=a.method)
         elif a.cmd == "find":
             r = {"windows": find_windows(a.title, a.limit)}
         elif a.cmd == "focus":

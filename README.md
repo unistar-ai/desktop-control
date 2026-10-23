@@ -23,6 +23,8 @@
 
 ```sh
 python desktop.py shot [--title QQ] [--out shot.png]   # 截全屏，或按窗口标题截取
+                                                       # 窗口被挡住也能截到真实内容（PrintWindow）；
+                                                       # --method screen 退化为截屏幕区域
 python desktop.py find [--title QQ]                    # 列出窗口标题和矩形
 python desktop.py focus --title QQ                     # 把窗口带到前台
 python desktop.py move 640 360
