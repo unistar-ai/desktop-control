@@ -28,10 +28,12 @@ python desktop.py shot [--title QQ] [--out shot.png]   # 截全屏，或按窗�
 python desktop.py find [--title QQ]                    # 列出窗口标题和矩形
 python desktop.py focus --title QQ                     # 把窗口带到前台
 python desktop.py move 640 360
-python desktop.py click 640 360 [--button right] [--double]
+python desktop.py click 640 360 [--button right] [--double] [--restore] [--if-idle 2]
+python desktop.py click 640 360 --method message --title QQ   # 不动用户光标的后台点击（对 D3D 自绘程序如 QQ 无效）
 python desktop.py scroll -3 [--x 640 --y 360]          # 正数向上滚，负数向下
 python desktop.py type "你好，世界"                      # 全 Unicode
 python desktop.py key "ctrl+c"                         # 组合键：ctrl/alt/shift/win + 按键
+python desktop.py idle                                 # 用户多久没碰键鼠（秒）
 ```
 
 每条命令 stdout 输出一个 JSON 对象；失败时输出 `{"error": "..."}` 且退出码为 1。

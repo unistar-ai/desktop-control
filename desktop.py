@@ -196,7 +196,77 @@ def move(x, y):
     return {"x": int(x), "y": int(y)}
 
 
-def click(x=None, y=None, button="left", double=False):
+# --- message-based input: PostMessage straight to the window, the user's cursor never moves ---
+
+WM_MOUSEMOVE, WM_CHAR, WM_MOUSEWHEEL = 0x200, 0x102, 0x20A
+BUTTON_MSGS = {"left": (0x201, 0x202), "right": (0x204, 0x205), "middle": (0x207, 0x208)}
+MK_BUTTON = {"left": 0x1, "right": 0x2, "middle": 0x10}
+
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+user32.RealChildWindowFromPoint.argtypes = [wintypes.HWND, wintypes.POINT]
+user32.RealChildWindowFromPoint.restype = wintypes.HWND
+
+
+def _resolve_hwnd(title=None, hwnd=None):
+    if hwnd:
+        return int(hwnd)
+    wins = find_windows(title)
+    if not wins:
+        raise RuntimeError(f"no visible window title contains {title!r}")
+    return wins[0]["hwnd"]
+
+
+def _client_pt(hwnd, x, y):
+    pt = wintypes.POINT(int(x), int(y))
+    user32.ScreenToClient(hwnd, ctypes.byref(pt))
+    return pt
+
+
+def _deep_child_at(hwnd, x, y):
+    cur, pt = hwnd, _client_pt(hwnd, x, y)
+    while True:
+        child = user32.RealChildWindowFromPoint(cur, pt)
+        if not child or child == cur:
+            break
+        cur, pt = child, _client_pt(child, x, y)
+    return cur, pt
+
+
+def _post_text_target(top):
+    """Where WM_CHAR should go: the browser widget for Electron apps, else the top window."""
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(child, _):
+        buf = ctypes.create_unicode_buffer(64)
+        ctypes.windll.user32.GetClassNameW(child, buf, 64)
+        if buf.value == "Chrome_RenderWidgetHostHWND":
+            found.append(child)
+            return False
+        return True
+
+    user32.EnumChildWindows(top, cb, 0)
+    return found[0] if found else top
+
+
+def click(x=None, y=None, button="left", double=False, method="sendinput", title=None, hwnd=None,
+          restore=False):
+    if method == "message":
+        top = _resolve_hwnd(title, hwnd)
+        target, pt = _deep_child_at(top, x, y)
+        lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+        down, up = BUTTON_MSGS[button]
+        user32.PostMessageW(target, WM_MOUSEMOVE, 0, lp)
+        for _ in range(2 if double else 1):
+            user32.PostMessageW(target, down, MK_BUTTON[button], lp)
+            user32.PostMessageW(target, up, 0, lp)
+        return {"clicked": button, "at": [int(x), int(y)], "double": bool(double),
+                "method": "message", "target_hwnd": target}
+    old = None
+    if restore and x is not None and y is not None:
+        old = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(old))
     if x is not None and y is not None:
         move(x, y)
     flags = {"left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -207,12 +277,21 @@ def click(x=None, y=None, button="left", double=False):
         seq.append(_mouse(flags[0]))
         seq.append(_mouse(flags[1]))
     send(*seq)
+    if old is not None:
+        user32.SetCursorPos(old.x, old.y)
     pos = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(pos))
-    return {"clicked": button, "at": [pos.x, pos.y], "double": bool(double)}
+    return {"clicked": button, "at": [pos.x, pos.y], "double": bool(double), "restored": old is not None}
 
 
-def scroll(clicks, x=None, y=None):
+def scroll(clicks, x=None, y=None, method="sendinput", title=None, hwnd=None):
+    if method == "message":
+        top = _resolve_hwnd(title, hwnd)
+        target, pt = _deep_child_at(top, x, y)
+        lp = ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)  # WM_MOUSEWHEEL takes screen coords
+        wp = ((int(clicks) * 120) & 0xFFFF) << 16
+        user32.PostMessageW(target, WM_MOUSEWHEEL, wp, lp)
+        return {"scrolled": int(clicks), "method": "message", "target_hwnd": target}
     if x is not None and y is not None:
         move(x, y)
     delta = (int(clicks) * 120) & 0xFFFFFFFF
@@ -220,7 +299,14 @@ def scroll(clicks, x=None, y=None):
     return {"scrolled": int(clicks)}
 
 
-def type_text(text):
+def type_text(text, method="sendinput", title=None, hwnd=None):
+    if method == "message":
+        top = _resolve_hwnd(title, hwnd)
+        target = _post_text_target(top)
+        data = text.encode("utf-16-le")
+        for i in range(0, len(data), 2):
+            user32.PostMessageW(target, WM_CHAR, data[i] | (data[i + 1] << 8), 0)
+        return {"typed_chars": len(text), "method": "message", "target_hwnd": target}
     data = text.encode("utf-16-le")
     seq = []
     for i in range(0, len(data), 2):
@@ -230,6 +316,28 @@ def type_text(text):
     for i in range(0, len(seq), 64):
         send(*seq[i:i + 64])
     return {"typed_chars": len(text)}
+
+
+# --- user-activity guard: only act when the human has been idle for N seconds ---
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def idle_seconds():
+    lii = LASTINPUTINFO()
+    lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    user32.GetLastInputInfo(ctypes.byref(lii))
+    return ((kernel32.GetTickCount() - lii.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+def wait_idle(seconds, timeout=30.0):
+    deadline = time.time() + timeout
+    while idle_seconds() < seconds:
+        if time.time() > deadline:
+            raise RuntimeError(f"user stayed active; waited {timeout:.0f}s for {seconds}s idle")
+        time.sleep(0.2)
+    return {"idle_seconds": round(idle_seconds(), 2)}
 
 
 VK = {"ctrl": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B,
@@ -292,17 +400,35 @@ def main(argv=None):
     sp.add_argument("y", type=int, nargs="?")
     sp.add_argument("--button", choices=["left", "right", "middle"], default="left")
     sp.add_argument("--double", action="store_true")
+    sp.add_argument("--method", choices=["sendinput", "message"], default="sendinput",
+                    help="message posts clicks to the window without moving the user's cursor")
+    sp.add_argument("--title", help="target window (required for --method message)")
+    sp.add_argument("--hwnd", type=int, help="target window handle (alternative to --title)")
+    sp.add_argument("--if-idle", type=float, default=0, metavar="SECONDS",
+                    help="sendinput only: wait until the user has been idle this long")
+    sp.add_argument("--restore", action="store_true",
+                    help="sendinput only: put the cursor back where it was after clicking")
 
     sp = sub.add_parser("scroll")
     sp.add_argument("clicks", type=int)
     sp.add_argument("--x", type=int)
     sp.add_argument("--y", type=int)
+    sp.add_argument("--method", choices=["sendinput", "message"], default="sendinput")
+    sp.add_argument("--title")
+    sp.add_argument("--hwnd", type=int)
 
     sp = sub.add_parser("type")
     sp.add_argument("text")
+    sp.add_argument("--method", choices=["sendinput", "message"], default="sendinput")
+    sp.add_argument("--title")
+    sp.add_argument("--hwnd", type=int)
+    sp.add_argument("--if-idle", type=float, default=0, metavar="SECONDS")
 
     sp = sub.add_parser("key")
     sp.add_argument("combo")
+    sp.add_argument("--if-idle", type=float, default=0, metavar="SECONDS")
+
+    sub.add_parser("idle")
 
     a = p.parse_args(argv)
     try:
@@ -315,13 +441,21 @@ def main(argv=None):
         elif a.cmd == "move":
             r = move(a.x, a.y)
         elif a.cmd == "click":
-            r = click(a.x, a.y, a.button, a.double)
+            if a.if_idle and a.method == "sendinput":
+                wait_idle(a.if_idle)
+            r = click(a.x, a.y, a.button, a.double, a.method, a.title, a.hwnd, a.restore)
         elif a.cmd == "scroll":
-            r = scroll(a.clicks, a.x, a.y)
+            r = scroll(a.clicks, a.x, a.y, a.method, a.title, a.hwnd)
         elif a.cmd == "type":
-            r = type_text(a.text)
+            if a.if_idle and a.method == "sendinput":
+                wait_idle(a.if_idle)
+            r = type_text(a.text, a.method, a.title, a.hwnd)
         elif a.cmd == "key":
+            if a.if_idle:
+                wait_idle(a.if_idle)
             r = key(a.combo)
+        elif a.cmd == "idle":
+            r = {"idle_seconds": round(idle_seconds(), 2)}
         else:
             raise RuntimeError(f"unknown command {a.cmd}")
         print(json.dumps(r, ensure_ascii=False))
