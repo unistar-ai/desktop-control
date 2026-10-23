@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pc-tools"
+version = "0.1.0"
+description = "Minimal Windows desktop control for AI agents: screenshot, window focus, mouse and full-Unicode keyboard, as a CLI and an MCP server"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = ["Pillow>=10"]
+
+[project.scripts]
+pctools-desktop = "desktop:main"
+pctools-mcp = "mcp_desktop:main"
+
+[tool.setuptools]
+py-modules = ["desktop", "mcp_desktop"]
