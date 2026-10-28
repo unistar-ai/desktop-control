@@ -13,55 +13,114 @@ PROTOCOL = "2025-06-18"
 
 TOOLS = [
     {"name": "screen_shot",
-     "description": "Capture the screen (or one window by title substring) to a PNG file and return its path and size. With a title, the default method captures the window's own content even when it is covered by other windows.",
+     "description": "Capture the screen or one window to PNG. Returns the image rect in global physical pixels. With a window, auto tries PrintWindow and reports fallback=true if it had to capture the screen area instead.",
      "inputSchema": {"type": "object", "properties": {
-         "title": {"type": "string", "description": "Substring of the window title to capture; omit for the full screen"},
-         "method": {"type": "string", "enum": ["auto", "printwindow", "screen"], "default": "auto",
-                    "description": "Only with title: auto/printwindow capture the window content itself; screen grabs its on-screen area (cheaper, but sees whatever covers it)"},
-         "out": {"type": "string", "description": "Output PNG path; omit for an auto name under pc-tools/shots"}}}},
+         "title": {"type": "string", "description": "Window title substring; ambiguous matches are rejected"},
+         "hwnd": {"type": "integer", "description": "Exact window handle, preferred when titles are ambiguous"},
+         "exact": {"type": "boolean", "default": False},
+         "method": {"type": "string", "enum": ["auto", "printwindow", "screen"], "default": "auto"},
+         "out": {"type": "string", "description": "Output PNG path; omit for an auto name under desktop-control/shots"}}}},
     {"name": "find_window",
-     "description": "List visible top-level windows whose title contains the substring, with their screen rectangles.",
+     "description": "List visible top-level windows with title, HWND and global screen rectangles.",
      "inputSchema": {"type": "object", "properties": {
-         "title": {"type": "string", "description": "Substring to match; empty lists all visible windows"}},
+         "title": {"type": "string", "description": "Substring to match; empty lists all visible windows"},
+         "exact": {"type": "boolean", "default": False}},
         "required": ["title"]}},
     {"name": "focus_window",
-     "description": "Bring the first window whose title contains the substring to the foreground.",
+     "description": "Restore and foreground one window by unambiguous title or exact HWND; verifies the foreground result.",
      "inputSchema": {"type": "object", "properties": {
-         "title": {"type": "string"}}, "required": ["title"]}},
+         "title": {"type": "string"}, "hwnd": {"type": "integer"},
+         "exact": {"type": "boolean", "default": False}}}},
     {"name": "mouse_move",
-     "description": "Move the mouse pointer to absolute screen coordinates (pixels).",
+     "description": "Move the pointer to global physical screen coordinates.",
      "inputSchema": {"type": "object", "properties": {
-         "x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}},
+         "x": {"type": "integer"}, "y": {"type": "integer"},
+         "if_idle": {"type": "number", "default": 0}}, "required": ["x", "y"]}},
     {"name": "mouse_click",
-     "description": "Click at screen coordinates (or the current position when omitted). Coordinates are physical pixels, origin top-left of the primary screen.",
+     "description": "Click at global physical coordinates. Coordinates must be supplied together. Supports cursor restore, idle guard, and message mode for compatible apps.",
      "inputSchema": {"type": "object", "properties": {
          "x": {"type": "integer"}, "y": {"type": "integer"},
          "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
-         "double": {"type": "boolean", "default": False}}}},
+         "double": {"type": "boolean", "default": False},
+         "method": {"type": "string", "enum": ["sendinput", "message"], "default": "sendinput"},
+         "title": {"type": "string"}, "hwnd": {"type": "integer"},
+         "restore": {"type": "boolean", "default": False},
+         "if_idle": {"type": "number", "default": 0}}}},
     {"name": "mouse_scroll",
-     "description": "Scroll the mouse wheel; positive clicks scroll up, negative scroll down. One click is one wheel notch.",
+     "description": "Scroll the wheel; positive clicks scroll up. Supports cursor restore, idle guard, and message mode for compatible apps.",
      "inputSchema": {"type": "object", "properties": {
-         "clicks": {"type": "integer"}, "x": {"type": "integer"}, "y": {"type": "integer"}},
+         "clicks": {"type": "integer"}, "x": {"type": "integer"}, "y": {"type": "integer"},
+         "method": {"type": "string", "enum": ["sendinput", "message"], "default": "sendinput"},
+         "title": {"type": "string"}, "hwnd": {"type": "integer"},
+         "restore": {"type": "boolean", "default": False},
+         "if_idle": {"type": "number", "default": 0}},
         "required": ["clicks"]}},
     {"name": "type_text",
-     "description": "Type text into the focused control; full Unicode (including Chinese) via SendInput.",
+     "description": "Type full Unicode into the focused control, or post text to a compatible window in message mode.",
      "inputSchema": {"type": "object", "properties": {
-         "text": {"type": "string"}}, "required": ["text"]}},
+         "text": {"type": "string"},
+         "method": {"type": "string", "enum": ["sendinput", "message"], "default": "sendinput"},
+         "title": {"type": "string"}, "hwnd": {"type": "integer"},
+         "if_idle": {"type": "number", "default": 0}}, "required": ["text"]}},
     {"name": "key_press",
-     "description": "Press a key or combo, e.g. \"enter\", \"ctrl+c\", \"alt+f4\". Modifiers: ctrl, alt, shift, win.",
+     "description": "Press a key or combo, e.g. enter or ctrl+c. Modifiers: ctrl, alt, shift, win.",
      "inputSchema": {"type": "object", "properties": {
-         "combo": {"type": "string"}}, "required": ["combo"]}},
+         "combo": {"type": "string"}, "if_idle": {"type": "number", "default": 0}},
+        "required": ["combo"]}},
+    {"name": "user_idle",
+     "description": "Return seconds since the user's last mouse or keyboard input.",
+     "inputSchema": {"type": "object", "properties": {}}},
 ]
 
+
+def _wait(a, method="sendinput"):
+    if a.get("if_idle", 0) and method == "sendinput":
+        D.wait_idle(a["if_idle"])
+
+
+def _move(a):
+    _wait(a)
+    return D.move(a["x"], a["y"])
+
+
+def _click(a):
+    method = a.get("method", "sendinput")
+    _wait(a, method)
+    return D.click(a.get("x"), a.get("y"), a.get("button", "left"), a.get("double", False),
+                   method, a.get("title"), a.get("hwnd"), a.get("restore", False))
+
+
+def _scroll(a):
+    method = a.get("method", "sendinput")
+    _wait(a, method)
+    return D.scroll(a["clicks"], a.get("x"), a.get("y"), method, a.get("title"),
+                    a.get("hwnd"), a.get("restore", False))
+
+
+def _type(a):
+    method = a.get("method", "sendinput")
+    _wait(a, method)
+    return D.type_text(a["text"], method, a.get("title"), a.get("hwnd"))
+
+
+def _key(a):
+    _wait(a)
+    return D.key(a["combo"])
+
+
 DISPATCH = {
-    "screen_shot": lambda **a: D.shot(out=a.get("out"), title=a.get("title"), method=a.get("method", "auto")),
-    "find_window": lambda **a: {"windows": D.find_windows(a.get("title", ""))},
-    "focus_window": lambda **a: D.focus_window(a["title"]),
-    "mouse_move": lambda **a: D.move(a["x"], a["y"]),
-    "mouse_click": lambda **a: D.click(a.get("x"), a.get("y"), a.get("button", "left"), a.get("double", False)),
-    "mouse_scroll": lambda **a: D.scroll(a["clicks"], a.get("x"), a.get("y")),
-    "type_text": lambda **a: D.type_text(a["text"]),
-    "key_press": lambda **a: D.key(a["combo"]),
+    "screen_shot": lambda **a: D.shot(out=a.get("out"), title=a.get("title"),
+                                      method=a.get("method", "auto"), hwnd=a.get("hwnd"),
+                                      exact=a.get("exact", False)),
+    "find_window": lambda **a: {"windows": D.find_windows(a.get("title", ""),
+                                                           exact=a.get("exact", False))},
+    "focus_window": lambda **a: D.focus_window(a.get("title"), a.get("hwnd"), a.get("exact", False)),
+    "mouse_move": _move,
+    "mouse_click": _click,
+    "mouse_scroll": _scroll,
+    "type_text": _type,
+    "key_press": _key,
+    "user_idle": lambda **a: {"idle_seconds": round(D.idle_seconds(), 2)},
 }
 
 
@@ -71,7 +130,7 @@ def handle(req):
     if method == "initialize":
         return {"protocolVersion": params.get("protocolVersion", PROTOCOL),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "desktop", "version": "0.1.0"}}
+                "serverInfo": {"name": "desktop-control", "version": "0.1.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":

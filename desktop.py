@@ -2,14 +2,16 @@
 
 CLI (every command prints one JSON object to stdout):
 
-  python desktop.py shot [--title TEXT] [--out PATH]
-  python desktop.py find [--title TEXT]
-  python desktop.py focus --title TEXT
-  python desktop.py move X Y
-  python desktop.py click [X Y] [--button left|right|middle] [--double]
-  python desktop.py scroll CLICKS [--x X] [--y Y]     # positive = wheel up
-  python desktop.py type TEXT                          # full Unicode via SendInput
-  python desktop.py key COMBO                          # e.g. "ctrl+c", "alt+f4", "enter"
+  python desktop.py shot [--title TEXT | --hwnd N] [--exact] [--out PATH]
+  python desktop.py find [--title TEXT] [--exact]
+  python desktop.py focus [--title TEXT | --hwnd N] [--exact]
+  python desktop.py move X Y [--if-idle N]
+  python desktop.py click [X Y] [--button left|right|middle] [--double] [--restore]
+  python desktop.py scroll CLICKS [--x X --y Y] [--restore]  # positive = wheel up
+  python desktop.py type TEXT                                # full Unicode via SendInput
+  python desktop.py key COMBO                                # e.g. "ctrl+c", "alt+f4", "enter"
+
+Window title matches must be unambiguous; use the HWND returned by find when needed.
 """
 
 import argparse
@@ -67,11 +69,13 @@ class BITMAPINFOHEADER(ctypes.Structure):
 
 
 PW_RENDERFULLCONTENT = 2
+HGDI_ERROR = ctypes.c_void_p(-1).value
 
 
 def _shot_printwindow(hwnd):
     """Capture a window's own content, even when it is covered by other windows."""
     gdi32 = ctypes.windll.gdi32
+    gdi32.SelectObject.restype = ctypes.c_void_p
     if user32.IsIconic(hwnd):
         raise RuntimeError("window is minimized; focus it first")
     r = wintypes.RECT()
@@ -80,10 +84,19 @@ def _shot_printwindow(hwnd):
     if w <= 0 or h <= 0:
         raise RuntimeError("window has no valid size")
     src_dc = user32.GetWindowDC(hwnd)
-    mem_dc = gdi32.CreateCompatibleDC(src_dc)
-    bmp = gdi32.CreateCompatibleBitmap(src_dc, w, h)
-    gdi32.SelectObject(mem_dc, bmp)
+    if not src_dc:
+        raise RuntimeError("GetWindowDC failed")
+    mem_dc = bmp = old_bmp = None
     try:
+        mem_dc = gdi32.CreateCompatibleDC(src_dc)
+        if not mem_dc:
+            raise RuntimeError("CreateCompatibleDC failed")
+        bmp = gdi32.CreateCompatibleBitmap(src_dc, w, h)
+        if not bmp:
+            raise RuntimeError("CreateCompatibleBitmap failed")
+        old_bmp = gdi32.SelectObject(mem_dc, bmp)
+        if not old_bmp or old_bmp == HGDI_ERROR:
+            raise RuntimeError("SelectObject failed")
         if not user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT):
             raise RuntimeError("PrintWindow failed")
         bi = BITMAPINFOHEADER()
@@ -95,8 +108,12 @@ def _shot_printwindow(hwnd):
         from PIL import Image
         return Image.frombuffer("RGB", (w, h), bytes(buf), "raw", "BGRX", 0, 1)
     finally:
-        gdi32.DeleteObject(bmp)
-        gdi32.DeleteDC(mem_dc)
+        if mem_dc and old_bmp and old_bmp != HGDI_ERROR:
+            gdi32.SelectObject(mem_dc, old_bmp)
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
         user32.ReleaseDC(hwnd, src_dc)
 
 
@@ -104,34 +121,45 @@ def _is_blank(img):
     return all(hi == 0 for _lo, hi in img.getextrema())
 
 
-def shot(out=None, title=None, method="auto"):
+def shot(out=None, title=None, method="auto", hwnd=None, exact=False):
     from PIL import ImageGrab
     img, used = None, "screen"
     rect = None
-    if title:
-        wins = find_windows(title)
-        if not wins:
-            raise RuntimeError(f"no visible window title contains {title!r}")
-        rect = wins[0]["rect"]
+    fallback = False
+    fallback_reason = None
+    if title or hwnd is not None:
+        win = _resolve_window(title, hwnd, exact)
+        rect = win["rect"]
         if method in ("auto", "printwindow"):
             try:
-                img = _shot_printwindow(wins[0]["hwnd"])
+                img = _shot_printwindow(win["hwnd"])
                 if _is_blank(img):
                     raise RuntimeError("PrintWindow returned a blank image")
                 used = "printwindow"
-            except Exception:
+            except Exception as exc:
                 if method == "printwindow":
                     raise
                 img = None
+                fallback = True
+                fallback_reason = str(exc)
     if img is None:
-        bbox = tuple(rect) if rect else None
-        img = ImageGrab.grab(bbox=bbox, include_layered_windows=True, all_screens=True)
+        if rect is None:
+            x = user32.GetSystemMetrics(76)
+            y = user32.GetSystemMetrics(77)
+            w = user32.GetSystemMetrics(78)
+            h = user32.GetSystemMetrics(79)
+            rect = [x, y, x + w, y + h]
+        img = ImageGrab.grab(bbox=tuple(rect), include_layered_windows=True, all_screens=True)
         used = "screen"
     if not out:
         out = Path(__file__).parent / "shots" / f"shot-{int(time.time() * 1000)}.png"
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     img.save(out)
-    return {"path": str(Path(out).resolve()), "width": img.width, "height": img.height, "method": used}
+    result = {"path": str(Path(out).resolve()), "width": img.width, "height": img.height,
+              "method": used, "rect": rect, "fallback": fallback}
+    if fallback_reason:
+        result["fallback_reason"] = fallback_reason
+    return result
 
 
 def send(*inputs):
@@ -149,7 +177,7 @@ def _keybd(vk, scan, flags):
     return INPUT(INPUT_KEYBOARD, INPUT_UNION(ki=KEYBDINPUT(vk, scan, flags, 0, 0)))
 
 
-def find_windows(title="", limit=50):
+def find_windows(title="", limit=50, exact=False):
     needle = (title or "").lower()
     out = []
 
@@ -163,7 +191,8 @@ def find_windows(title="", limit=50):
         buf = ctypes.create_unicode_buffer(n + 1)
         user32.GetWindowTextW(hwnd, buf, n + 1)
         t = buf.value
-        if needle in t.lower():
+        matched = t.lower() == needle if exact else needle in t.lower()
+        if matched:
             r = wintypes.RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(r))
             out.append({"hwnd": hwnd, "title": t, "rect": [r.left, r.top, r.right, r.bottom]})
@@ -173,22 +202,55 @@ def find_windows(title="", limit=50):
     return out
 
 
-def focus_window(title):
-    wins = find_windows(title)
-    if not wins:
-        raise RuntimeError(f"no visible window title contains {title!r}")
-    hwnd = wins[0]["hwnd"]
-    fg = user32.GetForegroundWindow()
-    cur = kernel32.GetCurrentThreadId()
-    other = user32.GetWindowThreadProcessId(fg, None)
-    user32.AttachThreadInput(cur, other, True)
-    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    user32.SetForegroundWindow(hwnd)
-    user32.BringWindowToTop(hwnd)
-    user32.AttachThreadInput(cur, other, False)
+def _window_from_hwnd(hwnd):
+    hwnd = int(hwnd)
+    if not hwnd or not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+        raise RuntimeError(f"invalid or invisible window hwnd {hwnd}")
+    n = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.GetWindowTextW(hwnd, buf, n + 1)
     r = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(r))
-    return {"ok": True, "title": wins[0]["title"], "rect": [r.left, r.top, r.right, r.bottom]}
+    return {"hwnd": hwnd, "title": buf.value, "rect": [r.left, r.top, r.right, r.bottom]}
+
+
+def _resolve_window(title=None, hwnd=None, exact=False):
+    if hwnd is not None:
+        return _window_from_hwnd(hwnd)
+    if not title:
+        raise RuntimeError("provide a window title or hwnd")
+    wins = find_windows(title, exact=exact)
+    if not wins:
+        qualifier = "equals" if exact else "contains"
+        raise RuntimeError(f"no visible window title {qualifier} {title!r}")
+    if len(wins) > 1:
+        choices = ", ".join(f"{w['hwnd']} ({w['title']!r})" for w in wins[:5])
+        raise RuntimeError(f"{len(wins)} windows match {title!r}; use --hwnd to choose: {choices}")
+    return wins[0]
+
+
+def focus_window(title=None, hwnd=None, exact=False):
+    win = _resolve_window(title, hwnd, exact)
+    hwnd = win["hwnd"]
+    fg = user32.GetForegroundWindow()
+    cur = kernel32.GetCurrentThreadId()
+    other = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    attached = False
+    try:
+        if other and other != cur:
+            attached = bool(user32.AttachThreadInput(cur, other, True))
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+        user32.BringWindowToTop(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(cur, other, False)
+    if user32.GetForegroundWindow() != hwnd:
+        raise RuntimeError(f"window {hwnd} did not become foreground")
+    r = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return {"ok": True, "hwnd": hwnd, "title": win["title"],
+            "rect": [r.left, r.top, r.right, r.bottom]}
 
 
 def move(x, y):
@@ -209,12 +271,12 @@ user32.RealChildWindowFromPoint.restype = wintypes.HWND
 
 
 def _resolve_hwnd(title=None, hwnd=None):
-    if hwnd:
-        return int(hwnd)
-    wins = find_windows(title)
-    if not wins:
-        raise RuntimeError(f"no visible window title contains {title!r}")
-    return wins[0]["hwnd"]
+    return _resolve_window(title, hwnd)["hwnd"]
+
+
+def _post(hwnd, message, wparam, lparam):
+    if not user32.PostMessageW(hwnd, message, wparam, lparam):
+        raise ctypes.WinError()
 
 
 def _client_pt(hwnd, x, y):
@@ -252,23 +314,24 @@ def _post_text_target(top):
 
 def click(x=None, y=None, button="left", double=False, method="sendinput", title=None, hwnd=None,
           restore=False):
+    if (x is None) != (y is None):
+        raise ValueError("x and y must be provided together")
     if method == "message":
+        if x is None:
+            raise ValueError("message click requires x and y")
         top = _resolve_hwnd(title, hwnd)
         target, pt = _deep_child_at(top, x, y)
         lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
         down, up = BUTTON_MSGS[button]
-        user32.PostMessageW(target, WM_MOUSEMOVE, 0, lp)
+        _post(target, WM_MOUSEMOVE, 0, lp)
         for _ in range(2 if double else 1):
-            user32.PostMessageW(target, down, MK_BUTTON[button], lp)
-            user32.PostMessageW(target, up, 0, lp)
+            _post(target, down, MK_BUTTON[button], lp)
+            _post(target, up, 0, lp)
         return {"clicked": button, "at": [int(x), int(y)], "double": bool(double),
                 "method": "message", "target_hwnd": target}
-    old = None
-    if restore and x is not None and y is not None:
-        old = wintypes.POINT()
-        user32.GetCursorPos(ctypes.byref(old))
-    if x is not None and y is not None:
-        move(x, y)
+    before = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(before))
+    target = [int(x), int(y)] if x is not None else [before.x, before.y]
     flags = {"left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
              "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
              "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP)}[button]
@@ -276,27 +339,42 @@ def click(x=None, y=None, button="left", double=False, method="sendinput", title
     for _ in range(2 if double else 1):
         seq.append(_mouse(flags[0]))
         seq.append(_mouse(flags[1]))
-    send(*seq)
-    if old is not None:
-        user32.SetCursorPos(old.x, old.y)
+    try:
+        if x is not None:
+            move(x, y)
+        send(*seq)
+    finally:
+        if restore and x is not None:
+            user32.SetCursorPos(before.x, before.y)
     pos = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(pos))
-    return {"clicked": button, "at": [pos.x, pos.y], "double": bool(double), "restored": old is not None}
+    return {"clicked": button, "at": target, "cursor_at": [pos.x, pos.y],
+            "double": bool(double), "restored": restore and x is not None}
 
 
-def scroll(clicks, x=None, y=None, method="sendinput", title=None, hwnd=None):
+def scroll(clicks, x=None, y=None, method="sendinput", title=None, hwnd=None, restore=False):
+    if (x is None) != (y is None):
+        raise ValueError("x and y must be provided together")
     if method == "message":
+        if x is None:
+            raise ValueError("message scroll requires x and y")
         top = _resolve_hwnd(title, hwnd)
         target, pt = _deep_child_at(top, x, y)
         lp = ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)  # WM_MOUSEWHEEL takes screen coords
         wp = ((int(clicks) * 120) & 0xFFFF) << 16
-        user32.PostMessageW(target, WM_MOUSEWHEEL, wp, lp)
+        _post(target, WM_MOUSEWHEEL, wp, lp)
         return {"scrolled": int(clicks), "method": "message", "target_hwnd": target}
-    if x is not None and y is not None:
-        move(x, y)
+    before = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(before))
     delta = (int(clicks) * 120) & 0xFFFFFFFF
-    send(_mouse(MOUSEEVENTF_WHEEL, delta))
-    return {"scrolled": int(clicks)}
+    try:
+        if x is not None:
+            move(x, y)
+        send(_mouse(MOUSEEVENTF_WHEEL, delta))
+    finally:
+        if restore and x is not None:
+            user32.SetCursorPos(before.x, before.y)
+    return {"scrolled": int(clicks), "restored": restore and x is not None}
 
 
 def type_text(text, method="sendinput", title=None, hwnd=None):
@@ -305,7 +383,7 @@ def type_text(text, method="sendinput", title=None, hwnd=None):
         target = _post_text_target(top)
         data = text.encode("utf-16-le")
         for i in range(0, len(data), 2):
-            user32.PostMessageW(target, WM_CHAR, data[i] | (data[i + 1] << 8), 0)
+            _post(target, WM_CHAR, data[i] | (data[i + 1] << 8), 0)
         return {"typed_chars": len(text), "method": "message", "target_hwnd": target}
     data = text.encode("utf-16-le")
     seq = []
@@ -380,20 +458,26 @@ def main(argv=None):
 
     sp = sub.add_parser("shot")
     sp.add_argument("--title")
+    sp.add_argument("--hwnd", type=int, help="exact window handle (alternative to --title)")
+    sp.add_argument("--exact", action="store_true", help="match the full window title")
     sp.add_argument("--out")
     sp.add_argument("--method", choices=["auto", "printwindow", "screen"], default="auto",
-                    help="with --title: printwindow captures the window even when covered; screen grabs its screen area")
+                    help="with a window: printwindow captures its content; screen grabs its screen area")
 
     sp = sub.add_parser("find")
     sp.add_argument("--title", default="")
     sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--exact", action="store_true")
 
     sp = sub.add_parser("focus")
-    sp.add_argument("--title", required=True)
+    sp.add_argument("--title")
+    sp.add_argument("--hwnd", type=int)
+    sp.add_argument("--exact", action="store_true")
 
     sp = sub.add_parser("move")
     sp.add_argument("x", type=int)
     sp.add_argument("y", type=int)
+    sp.add_argument("--if-idle", type=float, default=0, metavar="SECONDS")
 
     sp = sub.add_parser("click")
     sp.add_argument("x", type=int, nargs="?")
@@ -416,6 +500,8 @@ def main(argv=None):
     sp.add_argument("--method", choices=["sendinput", "message"], default="sendinput")
     sp.add_argument("--title")
     sp.add_argument("--hwnd", type=int)
+    sp.add_argument("--if-idle", type=float, default=0, metavar="SECONDS")
+    sp.add_argument("--restore", action="store_true")
 
     sp = sub.add_parser("type")
     sp.add_argument("text")
@@ -433,19 +519,23 @@ def main(argv=None):
     a = p.parse_args(argv)
     try:
         if a.cmd == "shot":
-            r = shot(out=a.out, title=a.title, method=a.method)
+            r = shot(out=a.out, title=a.title, method=a.method, hwnd=a.hwnd, exact=a.exact)
         elif a.cmd == "find":
-            r = {"windows": find_windows(a.title, a.limit)}
+            r = {"windows": find_windows(a.title, a.limit, a.exact)}
         elif a.cmd == "focus":
-            r = focus_window(a.title)
+            r = focus_window(a.title, a.hwnd, a.exact)
         elif a.cmd == "move":
+            if a.if_idle:
+                wait_idle(a.if_idle)
             r = move(a.x, a.y)
         elif a.cmd == "click":
             if a.if_idle and a.method == "sendinput":
                 wait_idle(a.if_idle)
             r = click(a.x, a.y, a.button, a.double, a.method, a.title, a.hwnd, a.restore)
         elif a.cmd == "scroll":
-            r = scroll(a.clicks, a.x, a.y, a.method, a.title, a.hwnd)
+            if a.if_idle and a.method == "sendinput":
+                wait_idle(a.if_idle)
+            r = scroll(a.clicks, a.x, a.y, a.method, a.title, a.hwnd, a.restore)
         elif a.cmd == "type":
             if a.if_idle and a.method == "sendinput":
                 wait_idle(a.if_idle)
