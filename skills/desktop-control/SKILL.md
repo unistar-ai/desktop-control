@@ -12,7 +12,7 @@ Install from the desktop-control repository root with `python -m pip install .`,
 
 - `find [--title TEXT] [--exact]` — list visible windows with title, HWND and global screen rectangles
 - `shot [--title TEXT | --hwnd N] [--method auto|printwindow|screen] [--out PATH]` — capture one window, or the full virtual screen when neither selector is given
-- `focus [--title TEXT | --hwnd N] [--exact]` — restore and foreground one window, then verify it became foreground
+- `focus [--title TEXT | --hwnd N] [--exact]` — bring one window to the foreground (a minimized one is restored first; a maximized one stays maximized), then verify it became foreground
 - `move X Y [--if-idle N]`
 - `click [X Y] [--button left|right|middle] [--double] [--restore] [--if-idle N]`
 - `scroll N [--x X --y Y] [--restore] [--if-idle N]`

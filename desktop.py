@@ -239,7 +239,10 @@ def focus_window(title=None, hwnd=None, exact=False):
     try:
         if other and other != cur:
             attached = bool(user32.AttachThreadInput(cur, other, True))
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        # SW_RESTORE only a minimized window: on a maximized one it would un-maximize it to the
+        # normal bounds, so every focus moved the window and the rect used for clicks went stale.
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
         user32.SetForegroundWindow(hwnd)
         user32.BringWindowToTop(hwnd)
     finally:
