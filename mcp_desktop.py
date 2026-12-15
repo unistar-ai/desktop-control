@@ -78,32 +78,32 @@ def _wait(a, method="sendinput"):
         D.wait_idle(a["if_idle"])
 
 
-def _move(a):
+def _move(**a):
     _wait(a)
     return D.move(a["x"], a["y"])
 
 
-def _click(a):
+def _click(**a):
     method = a.get("method", "sendinput")
     _wait(a, method)
     return D.click(a.get("x"), a.get("y"), a.get("button", "left"), a.get("double", False),
                    method, a.get("title"), a.get("hwnd"), a.get("restore", False))
 
 
-def _scroll(a):
+def _scroll(**a):
     method = a.get("method", "sendinput")
     _wait(a, method)
     return D.scroll(a["clicks"], a.get("x"), a.get("y"), method, a.get("title"),
                     a.get("hwnd"), a.get("restore", False))
 
 
-def _type(a):
+def _type(**a):
     method = a.get("method", "sendinput")
     _wait(a, method)
     return D.type_text(a["text"], method, a.get("title"), a.get("hwnd"))
 
 
-def _key(a):
+def _key(**a):
     _wait(a)
     return D.key(a["combo"])
 
